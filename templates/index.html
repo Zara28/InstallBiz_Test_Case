@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>Парсер и Анализатор файлов</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        body { background-color: #f8f9fa; padding-top: 2rem; padding-bottom: 2rem; }
+        .card { box-shadow: 0 4px 6px rgba(0,0,0,0.05); margin-bottom: 2rem; border: none; }
+        pre { background-color: #f1f3f5; padding: 15px; border-radius: 5px; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <h1 class="mb-4 text-center">Управление каталогом файлов</h1>
+
+    <!-- Блок скачивания -->
+    <div class="card p-4">
+        <h3 class="card-title">1. Страница скачивания</h3>
+        <div class="d-flex align-items-center gap-3 mb-3">
+            <button id="download-btn" class="btn btn-primary" onclick="startDownload()">Скачать данные</button>
+            <div id="status-badge" class="badge bg-secondary p-2">Ожидание запуска</div>
+        </div>
+        <div id="download-stats" class="text-muted" style="display: none;">
+            <strong>Время старта (НСК):</strong> <span id="start-time">-</span><br>
+            <strong>Прогресс:</strong> получено <span id="names-received">0</span> названий, скачиваю/скачано <span id="files-downloaded">0</span> из <span id="names-received-2">0</span>.
+        </div>
+    </div>
+
+    <!-- Блок файлов и расчетов -->
+    <div class="card p-4">
+        <h3 class="card-title">2. Файлы и расчёты</h3>
+
+        <div class="d-flex justify-content-between mb-3 align-items-center">
+            <div>
+                <button class="btn btn-outline-secondary btn-sm" onclick="fetchFiles()">Обновить список</button>
+                <button class="btn btn-outline-info btn-sm ms-2" onclick="selectAllGlobally()">Выбрать вообще все скачанные</button>
+                <button class="btn btn-outline-warning btn-sm ms-2" onclick="clearSelection()">Сбросить выбор</button>
+            </div>
+            <div>
+                <strong>Выбрано файлов: <span id="selected-count" class="text-primary">0</span></strong>
+            </div>
+        </div>
+
+        <table class="table table-hover align-middle">
+            <thead class="table-light">
+                <tr>
+                    <th scope="col"><input type="checkbox" id="select-page-cb" class="form-check-input" onclick="togglePageSelection()"> <label for="select-page-cb" style="font-weight: normal; font-size: 0.9em;">(на странице)</label></th>
+                    <th scope="col">Имя файла</th>
+                    <th scope="col">Время скачивания (НСК)</th>
+                </tr>
+            </thead>
+            <tbody id="files-body">
+                <!-- Контент таблицы -->
+            </tbody>
+        </table>
+
+        <!-- Пагинация -->
+        <nav>
+            <ul class="pagination justify-content-center" id="pagination-controls"></ul>
+        </nav>
+
+        <hr>
+        <button class="btn btn-success w-100" onclick="calculateStats()">Произвести расчёты для выбранных</button>
+
+        <div id="stats-result" class="mt-4" style="display: none;">
+            <h4>Общая статистика (частота цифр)</h4>
+            <pre id="total-stats"></pre>
+
+            <h4>Статистика по файлам</h4>
+            <pre id="file-stats"></pre>
+        </div>
+    </div>
+</div>
+
+<script>
+    let currentPage = 1;
+    const limit = 10;
+
+    // Глобальное состояние выбранных файлов (Set)
+    let selectedFiles = new Set();
+
+    // --- Логика статуса скачивания ---
+    setInterval(async () => {
+        try {
+            const res = await fetch('/api/status');
+            const data = await res.json();
+
+            const downloadBtn = document.getElementById('download-btn');
+            const badge = document.getElementById('status-badge');
+            const statsBlock = document.getElementById('download-stats');
+
+            // Если процесс запущен или уже есть скачанные данные
+            if (data.is_downloading || data.total_names_received > 0) {
+                statsBlock.style.display = 'block';
+                document.getElementById('start-time').innerText = data.start_time_nsk || '-';
+                document.getElementById('names-received').innerText = data.total_names_received;
+                document.getElementById('names-received-2').innerText = data.total_names_received;
+                document.getElementById('files-downloaded').innerText = data.total_downloaded;
+
+                if (data.is_downloading) {
+                    badge.className = 'badge bg-warning text-dark p-2';
+                    badge.innerText = 'Идет скачивание...';
+                    if (downloadBtn) downloadBtn.disabled = true; // Защита на случай отсутствия ID
+                } else {
+                    // Проверяем, скачали ли мы всё до конца
+                    const isFullyDownloaded = (data.total_names_received > 0 && data.total_names_received === data.total_downloaded);
+
+                    badge.className = isFullyDownloaded ? 'badge bg-success p-2' : 'badge bg-danger p-2';
+                    badge.innerText = isFullyDownloaded ? 'Завершено' : 'Остановлено (ошибка)';
+
+                    if (downloadBtn) downloadBtn.disabled = isFullyDownloaded;
+                }
+            } else {
+                // Если стейт абсолютно пустой (например, после перезапуска сервера)
+                if (downloadBtn) downloadBtn.disabled = false;
+                badge.className = 'badge bg-secondary p-2';
+                badge.innerText = 'Ожидание запуска';
+                statsBlock.style.display = 'none';
+            }
+        } catch (error) {
+            console.error("Ошибка при опросе сервера:", error);
+            // Если сервер вообще недоступен, возвращаем кнопку к жизни на всякий случай
+            const btn = document.getElementById('download-btn');
+            if (btn) btn.disabled = false;
+        }
+    }, 2000);
+
+    async function startDownload() {
+        document.getElementById('download-btn').disabled = true; // Сразу блокируем по клику
+        await fetch('/api/start-download', { method: 'POST' });
+    }
+
+    // --- Логика пагинации и отображения ---
+    async function fetchFiles(page = currentPage) {
+        currentPage = page;
+        const res = await fetch(`/api/files?page=${page}&limit=${limit}`);
+        const data = await res.json();
+
+        renderTable(data.items);
+        renderPagination(data.page, data.total_pages);
+        updateSelectedCount();
+    }
+
+    function renderTable(items) {
+        const tbody = document.getElementById('files-body');
+        tbody.innerHTML = '';
+
+        let allOnPageSelected = items.length > 0;
+
+        items.forEach(f => {
+            const isChecked = selectedFiles.has(f.name);
+            if (!isChecked) allOnPageSelected = false;
+
+            tbody.innerHTML += `
+                <tr>
+                    <td>
+                        <input type="checkbox" class="form-check-input row-cb"
+                               value="${f.name}"
+                               ${isChecked ? 'checked' : ''}
+                               onchange="handleRowCheck(this)">
+                    </td>
+                    <td><code>${f.name}</code></td>
+                    <td>${f.download_time}</td>
+                </tr>
+            `;
+        });
+
+        document.getElementById('select-page-cb').checked = allOnPageSelected;
+    }
+
+    function renderPagination(current, total) {
+        const ul = document.getElementById('pagination-controls');
+        ul.innerHTML = '';
+        if (total <= 1) return;
+
+        // Кнопка "Назад"
+        ul.innerHTML += `<li class="page-item ${current === 1 ? 'disabled' : ''}">
+            <button class="page-link" onclick="fetchFiles(${current - 1})">Назад</button>
+        </li>`;
+
+        // Настройка окна видимых страниц (по 2 слева и справа от текущей)
+        const delta = 2;
+        const range = [];
+
+        for (let i = 1; i <= total; i++) {
+            if (i === 1 || i === total || (i >= current - delta && i <= current + delta)) {
+                range.push(i);
+            }
+        }
+
+        let lastPushedPage;
+        for (let i of range) {
+            if (lastPushedPage) {
+                // Если пропуск ровно в 1 страницу, выводим её вместо многоточия
+                if (i - lastPushedPage === 2) {
+                    ul.innerHTML += `<li class="page-item"><button class="page-link" onclick="fetchFiles(${lastPushedPage + 1})">${lastPushedPage + 1}</button></li>`;
+                }
+                // Если пропуск больше, ставим многоточие
+                else if (i - lastPushedPage !== 1) {
+                    ul.innerHTML += `<li class="page-item disabled"><span class="page-link">...</span></li>`;
+                }
+            }
+            ul.innerHTML += `<li class="page-item ${i === current ? 'active' : ''}">
+                <button class="page-link" onclick="fetchFiles(${i})">${i}</button>
+            </li>`;
+            lastPushedPage = i;
+        }
+
+        // Кнопка "Вперед"
+        ul.innerHTML += `<li class="page-item ${current === total ? 'disabled' : ''}">
+            <button class="page-link" onclick="fetchFiles(${current + 1})">Вперед</button>
+        </li>`;
+    }
+
+    // --- Логика выбора (Checkboxes) ---
+    function handleRowCheck(checkbox) {
+        if (checkbox.checked) {
+            selectedFiles.add(checkbox.value);
+        } else {
+            selectedFiles.delete(checkbox.value);
+            document.getElementById('select-page-cb').checked = false;
+        }
+        updateSelectedCount();
+    }
+
+    function togglePageSelection() {
+        const selectAllCb = document.getElementById('select-page-cb').checked;
+        const checkboxes = document.querySelectorAll('.row-cb');
+
+        checkboxes.forEach(cb => {
+            cb.checked = selectAllCb;
+            if (selectAllCb) {
+                selectedFiles.add(cb.value);
+            } else {
+                selectedFiles.delete(cb.value);
+            }
+        });
+        updateSelectedCount();
+    }
+
+    async function selectAllGlobally() {
+        const res = await fetch('/api/files/all-names');
+        const names = await res.json();
+        names.forEach(n => selectedFiles.add(n));
+        fetchFiles(currentPage); // Перерисовка, чтобы проставить галочки
+    }
+
+    function clearSelection() {
+        selectedFiles.clear();
+        fetchFiles(currentPage);
+    }
+
+    function updateSelectedCount() {
+        document.getElementById('selected-count').innerText = selectedFiles.size;
+    }
+
+    // --- Логика расчетов ---
+    async function calculateStats() {
+        if (selectedFiles.size === 0) {
+            alert('Сначала выберите файлы для расчёта!');
+            return;
+        }
+
+        const res = await fetch('/api/calculate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ filenames: Array.from(selectedFiles) })
+        });
+        const stats = await res.json();
+
+        document.getElementById('stats-result').style.display = 'block';
+        document.getElementById('total-stats').innerText = JSON.stringify(stats.total_stats, null, 2);
+        document.getElementById('file-stats').innerText = JSON.stringify(stats.file_stats, null, 2);
+    }
+
+    // Инициализация
+    fetchFiles();
+</script>
+</body>
+</html>
